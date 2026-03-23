@@ -52,16 +52,64 @@ class Captcha:
             result = (True, "SOLVED", result)
         finally:
             self.log.debug_if(debug_enabled, result)
-            return result
+        return result
 
     def save_captcha(self, driver: webdriver, captcha_image_filepath: str):
         captcha_element = selenium_common.is_elem_present(driver, By.ID, "ctl00_ContentPlaceHolder1_CaptchaImg")
         captcha_input = selenium_common.is_elem_present(driver, By.ID, "ctl00_ContentPlaceHolder1_txtVerificationCode")
 
         if captcha_element and captcha_input:
-            img_base64_str = captcha_element.get_attribute("src")[23:]
-            img_base64 = str.encode(img_base64_str)
+            img_base64_data = None
 
+            # Approach 1: Canvas (works for same-origin or data URI images)
+            try:
+                result = driver.execute_script("""
+                    var img = document.getElementById('ctl00_ContentPlaceHolder1_CaptchaImg');
+                    if (!img || !img.complete || img.naturalWidth === 0) return null;
+                    var canvas = document.createElement('canvas');
+                    canvas.width = img.naturalWidth;
+                    canvas.height = img.naturalHeight;
+                    canvas.getContext('2d').drawImage(img, 0, 0);
+                    return canvas.toDataURL('image/jpeg').substring(23);
+                """)
+                if result and isinstance(result, str) and len(result) > 20:
+                    img_base64_data = result
+            except Exception as e:
+                self.log.debug(f"Canvas captcha extraction failed: {e}")
+
+            # Approach 2: Parse src attribute (works for data URI)
+            if not img_base64_data:
+                src_value = captcha_element.get_attribute("src")
+                self.log.debug(f"Captcha img src type: {'data URI' if src_value and src_value.startswith('data:') else 'URL'}, len={len(src_value) if src_value else 0}")
+                if src_value and src_value.startswith("data:") and "," in src_value:
+                    img_base64_data = src_value[src_value.index(",") + 1:]
+
+            # Approach 3: Fetch image via JS (works for URL src with cookies)
+            if not img_base64_data:
+                try:
+                    result = driver.execute_script("""
+                        var img = document.getElementById('ctl00_ContentPlaceHolder1_CaptchaImg');
+                        if (!img || !img.src) return null;
+                        var xhr = new XMLHttpRequest();
+                        xhr.open('GET', img.src, false);
+                        xhr.responseType = 'arraybuffer';
+                        xhr.send();
+                        if (xhr.status !== 200) return null;
+                        var bytes = new Uint8Array(xhr.response);
+                        var binary = '';
+                        for (var i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+                        return btoa(binary);
+                    """)
+                    if result and isinstance(result, str) and len(result) > 20:
+                        img_base64_data = result
+                except Exception as e:
+                    self.log.debug(f"XHR captcha fetch failed: {e}")
+
+            if not img_base64_data:
+                self.log.error("Could not extract captcha image data")
+                return False
+
+            img_base64 = str.encode(img_base64_data)
             with open(captcha_image_filepath, "wb") as image_file:
                 image_file.write(base64.decodebytes(img_base64))
 
@@ -88,6 +136,20 @@ class Captcha:
             return success, status, msg
 
         return False, "NO CAPTCHA FOUND IN", page_url
+
+    def hcaptcha(self, driver: webdriver, page_url: str, debug_enabled: bool):
+        site_key_element = selenium_common.is_elem_present(driver, By.CSS_SELECTOR, ".h-captcha[data-sitekey]")
+        if site_key_element:
+            site_key = site_key_element.get_attribute("data-sitekey")
+            return self._solve_captcha(
+                solve_callback=lambda: self.solver.hcaptcha(sitekey=site_key, url=page_url),
+                result_callback=lambda result: driver.execute_script(
+                    """document.querySelector('[name="h-captcha-response"]').innerText='{}'""".format(
+                        str(result["code"]))),
+                debug_enabled=debug_enabled
+            )
+
+        return False, "NO HCAPTCHA FOUND IN", page_url
 
     def recaptcha_v2(self, driver: webdriver, page_url: str, debug_enabled: bool):
         site_key_element = selenium_common.is_elem_present(driver, By.CSS_SELECTOR, "[data-sitekey]")
@@ -117,6 +179,8 @@ class Captcha:
 
             if captcha_type.lower() == "recaptcha_v2":
                 success, status, msg = self.recaptcha_v2(driver=driver, page_url=page_url, debug_enabled=debug_enabled)
+            elif captcha_type.lower() == "hcaptcha":
+                success, status, msg = self.hcaptcha(driver=driver, page_url=page_url, debug_enabled=debug_enabled)
             elif captcha_type.lower() == "normal_captcha":
                 success, status, msg = self.normal_captcha(driver=driver, page_url=page_url,
                                                            debug_enabled=debug_enabled)

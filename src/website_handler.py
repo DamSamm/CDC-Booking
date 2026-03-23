@@ -5,8 +5,11 @@ import sys
 import time
 from typing import Dict, Union
 
+import undetected_chromedriver as uc
 from selenium import webdriver
+from selenium.webdriver.chrome.service import Service as ChromeService
 from selenium.webdriver.common.by import By
+from selenium.webdriver.firefox.service import Service as FirefoxService
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import Select, WebDriverWait
 
@@ -32,8 +35,8 @@ class handler(CDCAbstract):
             raise Exception("Invalid BROWSER_TYPE")
 
         self.home_url = "https://www.cdc.com.sg"
-        self.booking_url = "https://bookingportal.cdc.com.sg:"
-        self.port = ""
+        self.booking_url = "https://bookingportal.cdc.com.sg"
+        self.port = ""  # populated after login if the URL contains a port
 
         self.captcha_solver = captcha_solver
         self.log = log
@@ -74,24 +77,262 @@ class handler(CDCAbstract):
             driver_name += ".exe"
         executable_path = os.path.join("drivers", self.platform, driver_name)
 
-        if browser_type.lower() == "firefox":
-            self.driver = webdriver.Firefox(executable_path=executable_path, options=options)
-        else:
-            self.driver = webdriver.Chrome(executable_path=executable_path, options=options)
+        remote_debugging = browser_config.get("remote_debugging", False)
+        remote_port = browser_config.get("remote_debugging_port", 9222)
+        manual_login = browser_config.get("manual_login", False)
 
-        self.driver.set_window_size(1600, 768)
+        if manual_login and browser_type.lower() == "chrome":
+            # Use nodriver (CDP-direct, no chromedriver) to launch Chrome.
+            # This bypasses Cloudflare since there's no chromedriver binary.
+            import asyncio
+            import threading
+            import nodriver as nd
+            from src.utils.nodriver_wrapper import NodriverWrapper
+
+            log.info("Launching browser via nodriver (Cloudflare bypass)...")
+
+            # Persistent profile keeps Cloudflare cookies between runs
+            profile_dir = os.path.join(os.path.abspath("temp"), "chrome_profile")
+            os.makedirs(profile_dir, exist_ok=True)
+
+            # Run nodriver in a background thread with a persistent event loop
+            self._nd_loop = asyncio.new_event_loop()
+            self._nd_browser = None
+
+            def _start_nodriver():
+                asyncio.set_event_loop(self._nd_loop)
+                self._nd_browser = self._nd_loop.run_until_complete(
+                    nd.start(
+                        headless=headless,
+                        user_data_dir=profile_dir,
+                        browser_args=[
+                            "--disable-blink-features=AutomationControlled",
+                            "--no-first-run",
+                            "--no-default-browser-check",
+                        ],
+                    )
+                )
+                self._nd_loop.run_forever()
+
+            self._nd_thread = threading.Thread(target=_start_nodriver, daemon=True)
+            self._nd_thread.start()
+
+            # Wait for nodriver to be ready
+            for _ in range(100):
+                if self._nd_browser is not None:
+                    break
+                time.sleep(0.1)
+            else:
+                raise Exception("nodriver failed to start")
+
+            log.info(f"nodriver Chrome started on port {self._nd_browser.config.port}")
+
+            # Use Selenium-compatible wrapper around nodriver
+            self.driver = NodriverWrapper(self._nd_browser, self._nd_loop)
+        elif remote_debugging and browser_type.lower() == "chrome":
+            # Connect to an existing Chrome instance launched by the user.
+            log.info(f"Connecting to existing Chrome on port {remote_port}...")
+            chrome_options = webdriver.ChromeOptions()
+            chrome_options.debugger_address = f"127.0.0.1:{remote_port}"
+            self.driver = webdriver.Chrome(options=chrome_options)
+        elif browser_type.lower() == "firefox":
+            self.driver = webdriver.Firefox(service=FirefoxService(executable_path=executable_path), options=options)
+        else:
+            # Use undetected-chromedriver to bypass bot-detection (hCaptcha, Cloudflare, etc.)
+            uc_options = uc.ChromeOptions()
+            uc_options.add_argument("--no-sandbox")
+            uc_options.add_argument("--no-proxy-server")
+            uc_options.add_argument("--disable-blink-features=AutomationControlled")
+            uc_options.add_argument("--window-size=1600,768")
+            self.driver = uc.Chrome(
+                options=uc_options,
+                headless=headless,
+                use_subprocess=True,
+            )
+            # CDP: inject stealth overrides on every new document so hCaptcha
+            # fingerprinting scripts see a real browser, not a WebDriver session.
+            self.driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
+                "source": """
+                    Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+                    Object.defineProperty(navigator, 'languages', {get: () => ['en-GB', 'en']});
+                    Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
+                    window.chrome = {runtime: {}};
+                    const originalQuery = window.navigator.permissions.query;
+                    window.navigator.permissions.query = (parameters) =>
+                        parameters.name === 'notifications'
+                            ? Promise.resolve({state: Notification.permission})
+                            : originalQuery(parameters);
+                """
+            })
+
+        self.remote_debugging = remote_debugging and browser_type.lower() == "chrome"
+        self.manual_login = manual_login and browser_type.lower() == "chrome"
+        if self.driver is not None:
+            self.driver.set_window_size(1600, 768)
         super().__init__(username=self.username, password=self.password, headless=headless)
 
     def __enter__(self):
         return self
 
     def __exit__(self, *args):
-        self.driver.close()
+        try:
+            if self.remote_debugging:
+                self.driver.close()
+            elif self.manual_login and hasattr(self, '_nd_loop'):
+                if self.driver:
+                    self.driver.quit()
+                self._nd_loop.call_soon_threadsafe(self._nd_loop.stop)
+            else:
+                self.driver.quit()
+        except Exception:
+            pass
 
     def _open_index(self, path: str, sleep_delay=None):
-        self.driver.get(f"{self.booking_url}{self.port}/{path}")
+        port_part = f":{self.port}" if self.port else ""
+        self.driver.get(f"{self.booking_url}{port_part}/{path}")
+        self._wait_for_cloudflare()
         if sleep_delay:
             time.sleep(sleep_delay)
+
+    def _wait_for_cloudflare(self, timeout=120):
+        """If Cloudflare is blocking or challenging, wait for it to resolve."""
+        start = time.time()
+        logged = False
+        retries_with_empty = 0
+        while time.time() - start < timeout:
+            try:
+                page_src = self.driver.page_source.lower()
+                title = self.driver.title.lower()
+            except Exception:
+                retries_with_empty += 1
+                if retries_with_empty > 3:
+                    self.log.warning("Browser session lost while waiting for Cloudflare.")
+                    return False
+                time.sleep(2)
+                continue
+            if not page_src and not title:
+                retries_with_empty += 1
+                if retries_with_empty > 5:
+                    self.log.warning("Page remained blank for too long.")
+                    return False
+                time.sleep(2)
+                continue
+            retries_with_empty = 0
+            is_blocked = "sorry, you have been blocked" in page_src
+            is_challenge = ("just a moment" in title or "checking" in title
+                           or "attention required" in title or "cloudflare" in title
+                           or "cf-browser-verification" in page_src
+                           or "turnstile" in page_src)
+            if is_blocked or is_challenge:
+                if not logged:
+                    status = "BLOCKED" if is_blocked else "JS challenge"
+                    self.log.info(f"Cloudflare {status} detected. Waiting for it to resolve...")
+                    logged = True
+                time.sleep(3)
+            else:
+                return True
+        self.log.error("Cloudflare challenge was not resolved within timeout.")
+        return False
+
+    def _click_turnstile(self):
+        """Try to click Cloudflare turnstile checkbox via JS."""
+        try:
+            self.driver.execute_script("""
+                // Try clicking turnstile checkbox inside iframe
+                var iframes = document.querySelectorAll('iframe');
+                for (var f of iframes) {
+                    if (f.src && f.src.includes('challenges.cloudflare')) {
+                        f.click();
+                        break;
+                    }
+                }
+                // Also try direct turnstile container
+                var ts = document.querySelector('.cf-turnstile');
+                if (ts) ts.click();
+                var cb = document.querySelector('#challenge-stage input[type="checkbox"]');
+                if (cb) cb.click();
+            """)
+        except Exception:
+            pass
+
+    def _manual_login(self):
+        """Use nodriver wrapper to pass Cloudflare and log in."""
+        # Step 1: Navigate to CDC and pass Cloudflare
+        self.log.info("Navigating to CDC homepage...")
+        self.driver.get(self.home_url)
+        time.sleep(3)
+
+        # Wait for Cloudflare challenge to resolve (up to ~2 min)
+        for attempt in range(40):
+            title = self.driver.title.lower()
+            if not title and not self.driver.current_url:
+                # Browser tab connection lost — wait and retry
+                self.log.warning("Browser tab unresponsive, waiting...")
+                time.sleep(3)
+                continue
+            if "comfortdelgro" in title:
+                self.log.info("Cloudflare passed! CDC homepage loaded.")
+                break
+            if attempt == 0:
+                self.log.info("Waiting for Cloudflare challenge to resolve...")
+            # Try to click Cloudflare turnstile checkbox if present
+            if attempt % 3 == 2:
+                self._click_turnstile()
+            time.sleep(3)
+        else:
+            self.log.error("Cloudflare challenge was not resolved.")
+            return False
+
+        # Step 2: Click login and fill credentials
+        from selenium.webdriver.support import expected_conditions as _EC
+
+        try:
+            trigger = selenium_common.WebDriverWait(self.driver, 10).until(
+                _EC.element_to_be_clickable((By.CSS_SELECTOR, "#login .dipl_modal_trigger_element"))
+            )
+            trigger.click()
+
+            learner_id_input = selenium_common.WebDriverWait(self.driver, 10).until(
+                _EC.visibility_of_element_located((By.ID, "userId_4"))
+            )
+            password_input = selenium_common.WebDriverWait(self.driver, 5).until(
+                _EC.visibility_of_element_located((By.ID, "password_4"))
+            )
+
+            learner_id_input.clear()
+            learner_id_input.send_keys(self.username)
+            password_input.clear()
+            password_input.send_keys(self.password)
+
+            success, _ = self.captcha_solver.solve(driver=self.driver, captcha_type="recaptcha_v2")
+            if not success:
+                self.log.error("Captcha solving failed. Check 2Captcha balance and API key.")
+                return False
+
+            login_btn = selenium_common.WebDriverWait(self.driver, 5).until(
+                _EC.element_to_be_clickable((By.CSS_SELECTOR, "input.btn-login-submit"))
+            )
+            login_btn.click()
+            selenium_common.dismiss_alert(driver=self.driver, timeout=5)
+
+            # Wait for redirect to booking portal
+            for _ in range(30):
+                time.sleep(1)
+                if "bookingportal.cdc.com.sg" in self.driver.current_url:
+                    break
+
+            current_url = self.driver.current_url
+            if "bookingportal.cdc.com.sg" in current_url:
+                port_match = re.search(r'bookingportal\.cdc\.com\.sg:(\d+)', current_url)
+                self.port = port_match.group(1) if port_match else ""
+                self.logged_in = True
+                self.log.info("Login successful! Bot is now active.")
+                return True
+        except Exception as e:
+            self.log.error(f"Automated login failed: {e}")
+
+        self.log.error("Login failed. Check credentials or captcha solver.")
+        return False
 
     def __str__(self):
         return super().__str__()
@@ -158,17 +399,56 @@ class handler(CDCAbstract):
 
     def check_logged_in(self):
         self._open_index("NewPortal/Booking/StatementBooking.aspx")
-        if self.port not in self.driver.current_url:
+        # When port is empty, check that we're still on bookingportal domain
+        if self.port:
+            logged_in = self.port in self.driver.current_url
+        else:
+            logged_in = "bookingportal.cdc.com.sg" in self.driver.current_url
+        if not logged_in:
             self.log.info("User has been timed out! Now logging out and in again...")
             self.account_logout()
             self.account_login()
             time.sleep(0.5)
+
+    def dismiss_hcaptcha(self, caller_identifier: str):
+        """Solve hCaptcha if present on the current page. Returns True if no captcha or solved successfully."""
+        if not selenium_common.is_elem_present(self.driver, By.CSS_SELECTOR, ".h-captcha[data-sitekey]", timeout=3):
+            return True
+        self.log.info(f"hCaptcha detected on {caller_identifier} page. Attempting to solve...")
+        success, _ = self.captcha_solver.solve(driver=self.driver, captcha_type="hcaptcha")
+        if success:
+            # Submit the form after solving hCaptcha (there's usually a submit button)
+            submit_btn = selenium_common.is_elem_present(self.driver, By.CSS_SELECTOR,
+                                                         "input[type='submit'], button[type='submit']", timeout=3)
+            if submit_btn:
+                submit_btn.click()
+                time.sleep(1)
+        return success
 
     def dismiss_normal_captcha(self, caller_identifier: str, solve_captcha: bool = False,
                                secondary_alert_timeout: int = 5, force_enabled: bool = False):
         is_captcha_present = selenium_common.is_elem_present(self.driver, By.ID, "ctl00_ContentPlaceHolder1_CaptchaImg",
                                                              timeout=5)
         if not is_captcha_present:
+            return True
+
+        # Check if the captcha modal is actually visible (shown by server).
+        # The modal has class "modal fade" when hidden, "modal fade in" when shown,
+        # and style display:block when visible.
+        captcha_modal_visible = False
+        try:
+            result = self.driver.execute_script("""
+                var modal = document.getElementById('captchaModal');
+                if (!modal) return false;
+                var style = window.getComputedStyle(modal);
+                return style.display !== 'none' && modal.classList.contains('in');
+            """)
+            captcha_modal_visible = bool(result)
+        except Exception:
+            pass
+
+        if not captcha_modal_visible:
+            self.log.debug("Captcha element exists but modal is not visible — skipping.")
             return True
 
         if solve_captcha:
@@ -241,21 +521,57 @@ class handler(CDCAbstract):
         if sleep_delay:
             time.sleep(sleep_delay)
 
-    def account_login(self):
-        self.open_home_page(sleep_delay=2)
+    def account_login(self, call_depth: int = 0):
+        if call_depth > 5:
+            self.log.error("Login failed after multiple attempts.")
+            return False
 
-        prompt_login_btn = selenium_common.wait_for_elem(self.driver, By.XPATH, "//*[@id='top-menu']/ul/li[10]/a")
-        prompt_login_btn.click()
+        manual_login = self.browser_config.get("manual_login", False)
+        if manual_login:
+            return self._manual_login()
 
-        learner_id_input = selenium_common.wait_for_elem(self.driver, By.NAME, "userId")
-        password_input = selenium_common.wait_for_elem(self.driver, By.NAME, "password")
+        from selenium.webdriver.support import expected_conditions as _EC
 
+        # Step 1: load the home page
+        self.driver.get(self.home_url)
+        time.sleep(3)
+        self._wait_for_cloudflare()
+
+        # Debug: save screenshot and page source to help identify correct selectors
+        self.driver.save_screenshot(os.path.join("temp", "login_page.png"))
+        with open(os.path.join("temp", "login_page.html"), "w", encoding="utf-8") as f:
+            f.write(self.driver.page_source)
+        self.log.info(f"Saved login page screenshot and source to temp/ (URL: {self.driver.current_url})")
+
+        # Step 2: click the login trigger element (div#login in the header).
+        # There are two div#login elements on the page; the trigger span inside
+        # them opens the login modal.  Click the first visible one.
+        trigger = selenium_common.WebDriverWait(self.driver, 10).until(
+            _EC.element_to_be_clickable((By.CSS_SELECTOR, "#login .dipl_modal_trigger_element"))
+        )
+        trigger.click()
+
+        # Step 3: wait for the Learner ID input to become visible inside the modal
+        learner_id_input = selenium_common.WebDriverWait(self.driver, 10).until(
+            _EC.visibility_of_element_located((By.ID, "userId_4"))
+        )
+
+        # Step 4: find the password input (should already be visible at this point)
+        password_input = selenium_common.WebDriverWait(self.driver, 5).until(
+            _EC.visibility_of_element_located((By.ID, "password_4"))
+        )
+
+        learner_id_input.clear()
         learner_id_input.send_keys(self.username)
+        password_input.clear()
         password_input.send_keys(self.password)
 
         success, _ = self.captcha_solver.solve(driver=self.driver, captcha_type="recaptcha_v2")
         if success:
-            login_btn = selenium_common.wait_for_elem(self.driver, By.ID, "BTNSERVICE2")
+            # Submit button: <input type="button" class="BTNSERVICE btn btn-primary btn-login-submit ...">
+            login_btn = selenium_common.WebDriverWait(self.driver, 5).until(
+                _EC.element_to_be_clickable((By.CSS_SELECTOR, "input.btn-login-submit"))
+            )
             login_btn.click()
 
             _, alert_text = selenium_common.dismiss_alert(driver=self.driver, timeout=5)
@@ -263,20 +579,36 @@ class handler(CDCAbstract):
                 self.log.info("Wrong captcha given.")
                 self.account_logout()
                 time.sleep(1)
-                return self.account_login()
+                return self.account_login(call_depth + 1)
             else:
-                url_digits = re.findall(r'\d+', self.driver.current_url)
-                if len(url_digits) > 0:
-                    self.port = str(url_digits[-1])
+                # Wait for the JS form POST to redirect to bookingportal.cdc.com.sg
+                try:
+                    selenium_common.WebDriverWait(self.driver, 15).until(
+                        _EC.url_contains("bookingportal.cdc.com.sg")
+                    )
+                except Exception:
+                    pass
+
+                current_url = self.driver.current_url
+                if "bookingportal.cdc.com.sg" in current_url:
+                    # Cloudflare may challenge on the booking portal domain
+                    self._wait_for_cloudflare()
+                    # Extract port if present (e.g. https://bookingportal.cdc.com.sg:8443/...)
+                    current_url = self.driver.current_url
+                    port_match = re.search(r'bookingportal\.cdc\.com\.sg:(\d+)', current_url)
+                    self.port = port_match.group(1) if port_match else ""
                     self.logged_in = True
                     return True
                 else:
                     self.account_logout()
                     time.sleep(1)
-                    return self.account_login()
+                    return self.account_login(call_depth + 1)
 
     def account_logout(self):
-        self._open_index("NewPortal/logOut.aspx?PageName=Logout")
+        try:
+            self._open_index("NewPortal/logOut.aspx?PageName=Logout")
+        except Exception:
+            pass
         self.log.info("Logged out.")
         self.logged_in = False
 
@@ -385,24 +717,35 @@ class handler(CDCAbstract):
             self.log.debug(f"User does not have {field_type.upper()} as an available option.")
             return False
 
+        # The normal captcha modal (id="captchaModal") appears on page load — must dismiss it
+        # BEFORE the course dropdown becomes interactive.
+        if not self.dismiss_normal_captcha(caller_identifier="Practical Lessons Booking", solve_captcha=True):
+            return self.open_practical_lessons_booking_page(field_type, call_depth + 1)
+
+        # Now the dropdown (id="ctl00_ContentPlaceHolder1_ddlCourse") should be accessible
         course_data = self.get_course_data()
         if not course_data:
-            self.log.error("Could not get course data. Program probably encountered a hCaptcha.")
+            self.log.error("Could not get course data after solving captcha.")
             raise Exception("Could not get course data. Program probably encountered a hCaptcha.")
 
         if len(course_data["available_courses"]) <= 1:
             self.log.warning(f"No {field_type.upper()} courses available.")
             return False
 
+        # Select "03. Class 3A Motorcar" (value="AUTOCAR-C3A") — triggers AJAX __doPostBack
         if not (self.select_course_from_name(course_data, "Class 3A Motorcar") or
                 self.select_course_from_idx(course_data, 1)):
             self.log.warning("Could not a select course.")
             return False
 
-        if not self.dismiss_normal_captcha(caller_identifier="Practical Lessons Booking", solve_captcha=True):
-            return self.open_practical_lessons_booking_page(field_type, call_depth + 1)
-
+        # Wait for UpdatePanel AJAX refresh to complete
         time.sleep(2)
+        loading_element = selenium_common.is_elem_present(self.driver, By.ID,
+                                                          "ctl00_ContentPlaceHolder1_UpdateProgress1")
+        if loading_element:
+            while loading_element.is_displayed():
+                time.sleep(0.5)
+
         if selenium_common.is_elem_present(self.driver, By.ID, "ctl00_ContentPlaceHolder1_lblFullBookMsg"):
             self.log.info("No available practical lessons currently.")
             self.notification_manager.send_notification_all(title="", msg="No available practical lessons currently")
@@ -459,9 +802,13 @@ class handler(CDCAbstract):
             self.log.debug(f"User does not have {field_type.upper()} as an available option.")
             return False
 
+        # Dismiss normal captcha modal first before dropdown becomes accessible
+        if not self.dismiss_normal_captcha(caller_identifier="Simulator Lessons Booking", solve_captcha=True):
+            return self.open_simulator_lessons_booking_page(field_type, call_depth + 1)
+
         course_data = self.get_course_data()
         if not course_data:
-            self.log.error("Could not get course data. Program probably encountered a hCaptcha.")
+            self.log.error("Could not get course data after solving captcha.")
             raise Exception("Could not get course data. Program probably encountered a hCaptcha.")
 
         if len(course_data["available_courses"]) <= 1:
@@ -473,10 +820,14 @@ class handler(CDCAbstract):
             self.log.warning("Could not a select course.")
             return False
 
-        if not self.dismiss_normal_captcha(caller_identifier="Simulator Lessons Booking", solve_captcha=True):
-            return self.open_simulator_lessons_booking_page(field_type, call_depth + 1)
-
+        # Wait for UpdatePanel AJAX refresh
         time.sleep(2)
+        loading_element = selenium_common.is_elem_present(self.driver, By.ID,
+                                                          "ctl00_ContentPlaceHolder1_UpdateProgress1")
+        if loading_element:
+            while loading_element.is_displayed():
+                time.sleep(0.5)
+
         if selenium_common.is_elem_present(self.driver, By.ID, "ctl00_ContentPlaceHolder1_lblFullBookMsg"):
             self.log.info("No available simulator lessons currently.")
             return False
@@ -692,7 +1043,8 @@ class handler(CDCAbstract):
             return False
 
         number_of_slots_needed = self.program_config["slots_per_type"][field_type]
-        if self.auto_reserve and number_of_slots_needed > 0:
+        can_book_next = getattr(self, f"can_book_next_{field_type}", True)
+        if self.auto_reserve and number_of_slots_needed > 0 and can_book_next:
             earliest_sessions_to_be_reserved = self.get_earliest_time_slots(earlier_sessions, number_of_slots_needed,
                                                                             field_type)
             to_be_removed_reservations = {}
@@ -745,6 +1097,7 @@ class handler(CDCAbstract):
                                                                                 number_of_slots_needed, field_type)
 
                 for date_str, time_slots in earliest_sessions_to_be_reserved.items():
+                    should_break_outer = False
                     for time_slot in time_slots:
                         input_element_id = web_elements_in_view[f"{date_str} : {time_slot}"]
                         input_element = selenium_common.wait_for_elem(self.driver, By.ID, input_element_id)
@@ -761,20 +1114,24 @@ class handler(CDCAbstract):
                                 f"Failed to reserve a {field_type.upper()} slot on {date_str} : {time_slot}. "
                                 f"Reason: {alert_text}")
                             if any(e in alert_text for e in ["Store Value:", "before", "exceeded the maximum number"]):
+                                should_break_outer = True
                                 break
                             elif "Back to Back session is not allowed" in alert_text:  # for simulator
                                 continue
-                    else:  # only executed if there is no alert
-                        if date_str not in reserved_sessions:
-                            reserved_sessions[date_str] = [time_slot]
                         else:
-                            reserved_sessions[date_str].append(time_slot)
+                            # Successfully reserved — record immediately
+                            if date_str not in reserved_sessions:
+                                reserved_sessions[date_str] = [time_slot]
+                            else:
+                                reserved_sessions[date_str].append(time_slot)
 
-                        available_sessions[date_str].remove(time_slot)
-                        if len(available_sessions[date_str]) == 0:
-                            del available_sessions[date_str]
-                        continue
-                    break  # only executed if there is an alert
+                            if date_str in available_sessions and time_slot in available_sessions[date_str]:
+                                available_sessions[date_str].remove(time_slot)
+                                if len(available_sessions[date_str]) == 0:
+                                    del available_sessions[date_str]
+
+                    if should_break_outer:
+                        break
 
         self.set_attribute_with_fieldtype("reserved_sessions", field_type, dict(reserved_sessions))
         self.set_attribute_with_fieldtype("available_sessions", field_type, dict(available_sessions))

@@ -58,7 +58,7 @@ class utils:
             return config
 
     def init_config_with_default(config: dict, default_config: dict):
-        for configValue, configType in enumerate(default_config):
+        for configType, configValue in default_config.items():
             if not utils.check_key_existence_in_dict(config, configType):
                 config[configType] = configValue
         return config
@@ -83,11 +83,14 @@ class utils:
 
         return result
 
-    def clear_directory(directory: str, log=DEFAULT_LOG):
+    def clear_directory(directory: str, log=DEFAULT_LOG, exclude=None):
         if not utils.os.path.isdir(directory):
             return log.error(f"Directory: {utils.os.path.join(utils.os.getcwd(), directory)} does not exist.")
 
+        exclude = exclude or []
         for filename in utils.os.listdir(directory):
+            if filename in exclude:
+                continue
             file_path = utils.os.path.join(directory, filename)
 
             try:

@@ -24,8 +24,9 @@ if __name__ == "__main__":
     if not os.path.exists("temp"):
         os.makedirs("temp")
     else:
-        utils.clear_directory("temp", log)
+        utils.clear_directory("temp", log, exclude=["chrome_profile"])
 
+    _should_restart = True
     while True:
         with handler(
                 login_credentials=config["cdc_login_credentials"],
@@ -91,15 +92,17 @@ if __name__ == "__main__":
                 # cdc_handler.driver.quit()
 
                 if not program_config["auto_restart"]:
-                    break
+                    _should_restart = False
+                else:
+                    sleep_duration = datetime.timedelta(hours=1)
+                    message = f"Program restarting in {sleep_duration} at {datetime.datetime.now() + sleep_duration}..."
+                    notification_manager.send_notification_all(title="", msg=message)
+                    log.info(message +
+                             "\n# ------------------------------------- - ------------------------------------ #\n\n")
+                    time.sleep(sleep_duration.total_seconds())
 
-                sleep_duration = datetime.timedelta(hours=1)
-                message = f"Program restarting in {sleep_duration} at {datetime.datetime.now() + sleep_duration}..."
-                notification_manager.send_notification_all(title="", msg=message)
-                log.info(message +
-                         "\n# ------------------------------------- - ------------------------------------ #\n\n")
-                time.sleep(sleep_duration.total_seconds())
-                continue
+        if not _should_restart:
+            break
 
     log.info("Program exited.")
     notification_manager.send_notification_all(title="", msg="Program exited.")

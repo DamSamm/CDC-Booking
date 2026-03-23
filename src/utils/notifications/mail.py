@@ -54,8 +54,7 @@ class Mail:
             self.log.error(f"Something went wrong while sending an email: {e}")
         else:
             mail_success = True
-        finally:
-            return mail_success
+        return mail_success
 
     def set_default_recipient(self, recipient: str):
         self.default_recipient = recipient
