@@ -10,9 +10,9 @@ Features:
   - Notify user (via Telegram & E-mail) if earlier session is found
   - Attempt to reserve the session if possible
 
-Full credit goes to [cdc-helper](https://github.com/mfjkri/cdc-helper) by [mfjkri](https://github.com/mfjkri) where I 
-forked this repository from. I refactored the code, added the ability to book Simulator sessions, fixed some bugs, and 
-then some.
+Originally created by [mfjkri](https://github.com/mfjkri) as [cdc-helper](https://github.com/mfjkri/cdc-helper), then forked and improved by [Zhannyhong](https://github.com/Zhannyhong) as [cdc-bot](https://github.com/Zhannyhong/cdc-bot) — who refactored the code, added Simulator booking, and fixed various bugs.
+
+This fork adds nodriver-based Cloudflare bypass, automated reCAPTCHA solving via 2Captcha, and additional stability fixes.
 
 ---
 
